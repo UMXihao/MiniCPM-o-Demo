@@ -37,6 +37,11 @@ logger = logging.getLogger("cpp_backend")
 _AUDIO_INPUT_SR = 16000
 _AUDIO_OUTPUT_SR = 24000
 
+# MiniCPM-o media type
+MEDIA_TYPE_AUDIO = 0
+MEDIA_TYPE_VIDEO = 1
+MEDIA_TYPE_OMNI = 2
+
 # System prompt 模板 — 来自 modeling_minicpmo.py audio_assistant 模式
 # key: (duplex, lang) → (voice_clone_prompt, assistant_prompt)
 _SYSTEM_PROMPTS: Dict[tuple, Dict[str, str]] = {
@@ -199,7 +204,7 @@ class CppBackendWorker:
         duplex_pause_timeout: float = 60.0,
         llm_model: str = "",
         cpp_server_port: Optional[int] = None,
-        ctx_size: int = 32768,
+        ctx_size: int = 4096,
         n_gpu_layers: int = 99,
         **kwargs,
     ):
@@ -252,8 +257,10 @@ class CppBackendWorker:
         )
 
         self._start_cpp_server()
-        self._call_omni_init(media_type=2, duplex_mode=True)
+        # self._call_omni_init(media_type=2, duplex_mode=True)
+        self._call_omni_init(media_type=MEDIA_TYPE_AUDIO, duplex_mode=True,)
         self._last_duplex_mode = True
+        self._last_media_type = MEDIA_TYPE_AUDIO
 
         self.state.status = WorkerStatus.IDLE
         logger.info(f"[GPU {self.gpu_id}] C++ backend ready")
@@ -278,7 +285,7 @@ class CppBackendWorker:
         system_prompt_text: Optional[str] = None,
         ref_audio_path: Optional[str] = None,
         prompt_wav_path: Optional[str] = None,
-        media_type: int = 2,
+        media_type: int = MEDIA_TYPE_AUDIO,
         lang: Optional[str] = None,
         system_content: Any = None,
         length_penalty: float = 1.1,
@@ -290,7 +297,9 @@ class CppBackendWorker:
                   （见 _call_update_session_config 文档）。
         """
         self._reset_output_dir()
-        self._duplex_chunk_counter = 0
+        # omni_init 已经完成 cnt=0 的初始化 Prefill
+        # 第一段真实音频必须从 cnt=1 开始
+        self._duplex_chunk_counter = 1
         self._round_number = 0
         self._sent_wav_files = set()
         self._duplex_length_penalty = float(length_penalty)
@@ -316,30 +325,55 @@ class CppBackendWorker:
         frame_list: Optional[list] = None,
         max_slice_nums: int = 1,
     ) -> Dict[str, Any]:
-        """Duplex 预填充 → /v1/stream/prefill"""
+        # """Duplex 预填充 → /v1/stream/prefill"""
+        # cnt = self._duplex_chunk_counter
+        # self._duplex_chunk_counter += 1
+        #
+        # temp_audio = ""
+        # if audio_waveform is not None and len(audio_waveform) > 0:
+        #     temp_audio = self._save_audio_to_temp(audio_waveform, f"duplex_{cnt}")
+        #
+        # temp_image = ""
+        # n_vision_images = 0
+        # if frame_list:
+        #     temp_image = self._save_pil_image_to_temp(frame_list[0], f"duplex_{cnt}")
+        #     n_vision_images = 1
+        #
+        # self._call_prefill(temp_audio, temp_image, cnt, max_slice_nums)
+        #
+        # if frame_list and len(frame_list) > 1:
+        #     for i, frame in enumerate(frame_list[1:], 1):
+        #         extra_img = self._save_pil_image_to_temp(frame, f"duplex_{cnt}_f{i}")
+        #         self._call_prefill("", extra_img, cnt + i, max_slice_nums)
+        #         n_vision_images += 1
+        #
+        # self._cleanup_temp_files(temp_audio, temp_image)
+        # return {"n_vision_images": n_vision_images}
+        """Audio-only"""
+        if audio_waveform is None or len(audio_waveform) == 0:
+            raise ValueError("Audio-only duplex requires audio input")
+
+        # 保留原来的音频 Chunk 编号递增机制
         cnt = self._duplex_chunk_counter
         self._duplex_chunk_counter += 1
 
-        temp_audio = ""
-        if audio_waveform is not None and len(audio_waveform) > 0:
-            temp_audio = self._save_audio_to_temp(audio_waveform, f"duplex_{cnt}")
+        temp_audio = self._save_audio_to_temp(
+            audio_waveform,
+            f"duplex_{cnt}"
+        )
 
-        temp_image = ""
-        n_vision_images = 0
-        if frame_list:
-            temp_image = self._save_pil_image_to_temp(frame_list[0], f"duplex_{cnt}")
-            n_vision_images = 1
+        try:
+            # Audio-only: 图片路径始终为空
+            self._call_prefill(
+                audio_path=temp_audio,
+                img_path="",
+                cnt=cnt,
+                max_slice_nums=-1,
+            )
+        finally:
+            self._cleanup_temp_files(temp_audio)
 
-        self._call_prefill(temp_audio, temp_image, cnt, max_slice_nums)
-
-        if frame_list and len(frame_list) > 1:
-            for i, frame in enumerate(frame_list[1:], 1):
-                extra_img = self._save_pil_image_to_temp(frame, f"duplex_{cnt}_f{i}")
-                self._call_prefill("", extra_img, cnt + i, max_slice_nums)
-                n_vision_images += 1
-
-        self._cleanup_temp_files(temp_audio, temp_image)
-        return {"n_vision_images": n_vision_images}
+        return {"n_vision_images": 0}
 
     def duplex_generate(self, force_listen: bool = False) -> "DuplexGenerateResult":
         """Duplex 生成 → /v1/stream/decode + scan WAV files"""
@@ -473,7 +507,7 @@ class CppBackendWorker:
         """每次会话结束后完全重启 llama-server，保证下次会话状态绝对干净。"""
         self._round_number = 0
         self._last_duplex_mode = None
-        self._last_media_type = 2
+        self._last_media_type = MEDIA_TYPE_AUDIO
         t_break = getattr(self, '_last_break_time', 0.0)
         if t_break > 0.0:
             flag_paths = [
@@ -504,9 +538,9 @@ class CppBackendWorker:
             self._stop_cpp_server()
             logger.info("full_reinit: restarting llama-server...")
             self._start_cpp_server()
-            self._call_omni_init(media_type=2, duplex_mode=True)
+            self._call_omni_init(media_type=MEDIA_TYPE_AUDIO, duplex_mode=True, )
             self._last_duplex_mode = True
-            self._last_media_type = 2
+            self._last_media_type = MEDIA_TYPE_AUDIO
             logger.info("full_reinit: omni context re-initialized successfully")
         except Exception as e:
             logger.error(f"full_reinit failed: {e}", exc_info=True)
@@ -1023,7 +1057,7 @@ class CppBackendWorker:
 
     def _call_omni_init(
         self,
-        media_type: int = 2,
+        media_type: int = MEDIA_TYPE_AUDIO,
         duplex_mode: bool = True,
         lang: Optional[str] = None,
         system_content: Any = None,

@@ -2195,17 +2195,18 @@ async def duplex_ws(ws: WebSocket):
         # 解码图像帧（可选）
         frame_list = None
         user_frame_rel: Optional[str] = None
-        frame_b64_list = msg.get("frame_base64_list")
-        if frame_b64_list:
-            from PIL import Image
-            import io
-            frame_list = []
-            for fb64 in frame_b64_list:
-                frame_bytes = base64.b64decode(fb64)
-                # 录制：保存原始 JPEG 帧（在 PIL 解码之前）
-                if session_recorder and user_frame_rel is None:
-                    user_frame_rel = session_recorder.save_user_frame(chunk_idx, frame_bytes)
-                frame_list.append(Image.open(io.BytesIO(frame_bytes)))
+        """Audio-only: 不解析、不缓存、不录制视频帧"""
+        # frame_b64_list = msg.get("frame_base64_list")
+        # if frame_b64_list:
+        #     from PIL import Image
+        #     import io
+        #     frame_list = []
+        #     for fb64 in frame_b64_list:
+        #         frame_bytes = base64.b64decode(fb64)
+        #         # 录制：保存原始 JPEG 帧（在 PIL 解码之前）
+        #         if session_recorder and user_frame_rel is None:
+        #             user_frame_rel = session_recorder.save_user_frame(chunk_idx, frame_bytes)
+        #         frame_list.append(Image.open(io.BytesIO(frame_bytes)))
 
         # per-chunk Force Listen 标记
         chunk_force_listen = bool(msg.get("force_listen", False))
@@ -2222,7 +2223,7 @@ async def duplex_ws(ws: WebSocket):
                 prefill_result = worker.duplex_prefill(
                     audio_waveform=audio_waveform,
                     frame_list=frame_list,
-                    max_slice_nums=chunk_max_slice_nums,
+                    max_slice_nums=1,
                 )
                 t_prefill = time.perf_counter()
                 gen_result = worker.duplex_generate(force_listen=chunk_force_listen)
@@ -2443,8 +2444,10 @@ async def duplex_ws(ws: WebSocket):
                 )
 
                 try:
-                    duplex_type = "omni_duplex" if client_session_id.startswith("omni") else "audio_duplex"
-                    duplex_media_type = 2
+                    # duplex_type = "omni_duplex" if client_session_id.startswith("omni") else "audio_duplex"
+                    # duplex_media_type = 2
+                    duplex_type = "audio_duplex"
+                    duplex_media_type = 0
 
                     # 双工目前前端只传 system_prompt 字符串，直接作为 system_content 下发
                     duplex_system_content = msg.get("system_content") or system_prompt
