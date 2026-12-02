@@ -554,7 +554,7 @@ class MiniCPMOWorker:
         system_prompt_text: Optional[str] = None,
         ref_audio_path: Optional[str] = None,
         prompt_wav_path: Optional[str] = None,
-        media_type: int = 2,
+        media_type: int = 1,
         lang: Optional[str] = None,
         system_content: Any = None,
         length_penalty: Optional[float] = None,
@@ -2157,6 +2157,7 @@ async def duplex_ws(ws: WebSocket):
     audio_chunk_stats_task: Optional[asyncio.Task] = None
     dropped_audio_chunk_count = 0
     processed_audio_chunk_count = 0
+    cpp_backend_failed = False
 
     async def pause_timeout_watchdog(timeout: float):
         """暂停超时看门狗"""
@@ -2164,6 +2165,9 @@ async def duplex_ws(ws: WebSocket):
         logger.warning(f"Duplex pause timeout ({timeout}s), releasing Worker")
         worker.state.status = WorkerStatus.IDLE
         worker.state.current_session_id = None
+        logger.warning(f"Duplex pause timeout ({timeout}s), closing session for cleanup")
+        # Keep unavailable until the finally block has completed full_reinit.
+        worker.state.status = WorkerStatus.LOADING
         try:
             await ws.send_json({"type": "timeout", "reason": f"Pause timeout ({timeout}s)"})
             await ws.close(code=1000, reason="Pause timeout")
@@ -2172,6 +2176,9 @@ async def duplex_ws(ws: WebSocket):
 
     async def _process_audio_chunk(msg: Dict[str, Any]) -> None:
         nonlocal chunk_idx, dropped_audio_chunk_count
+        nonlocal chunk_idx, dropped_audio_chunk_count, cpp_backend_failed
+        if cpp_backend_failed:
+            return  # Do not repeatedly send audio after the C++ process dies.
         if worker.state.status == WorkerStatus.DUPLEX_PAUSED:
             await ws.send_json({"type": "error", "error": "Worker is paused"})
             return
@@ -2324,11 +2331,21 @@ async def duplex_ws(ws: WebSocket):
             logger.info("Duplex websocket disconnected during result send")
         except Exception as e:
             logger.error(f"Duplex prefill/generate failed: {e}", exc_info=True)
+            cpp_dead = hasattr(worker, "is_cpp_healthy") and not worker.is_cpp_healthy()
             try:
                 await ws.send_json({"type": "error", "error": str(e)})
             except (WebSocketDisconnect, RuntimeError):
                 # 连接已关闭时不再尝试发送，避免二次异常污染日志
                 pass
+
+            if cpp_dead:
+                cpp_backend_failed = True
+                worker.state.status = WorkerStatus.LOADING
+                logger.error("Duplex C++ process died; closing WS and recovering once")
+                try:
+                    await ws.close(code=1011, reason="C++ inference server exited")
+                except Exception:
+                    pass
 
     async def _audio_chunk_worker():
         nonlocal processed_audio_chunk_count
@@ -2337,8 +2354,12 @@ async def duplex_ws(ws: WebSocket):
             try:
                 if msg is None:
                     return
+                if cpp_backend_failed:
+                    return
                 await _process_audio_chunk(msg)
                 processed_audio_chunk_count += 1
+                if cpp_backend_failed:
+                    return
             finally:
                 audio_chunk_queue.task_done()
 
@@ -2447,7 +2468,7 @@ async def duplex_ws(ws: WebSocket):
                     # duplex_type = "omni_duplex" if client_session_id.startswith("omni") else "audio_duplex"
                     # duplex_media_type = 2
                     duplex_type = "audio_duplex"
-                    duplex_media_type = 0
+                    duplex_media_type = 1
 
                     # 双工目前前端只传 system_prompt 字符串，直接作为 system_content 下发
                     duplex_system_content = msg.get("system_content") or system_prompt
@@ -2611,6 +2632,7 @@ async def duplex_ws(ws: WebSocket):
     except Exception as e:
         logger.error(f"Duplex WebSocket error: {e}", exc_info=True)
     finally:
+        worker.state.status = WorkerStatus.LOADING
         # 录制：finalize（flush recording.json + 更新 meta.json）
         if session_recorder:
             try:
@@ -2638,7 +2660,7 @@ async def duplex_ws(ws: WebSocket):
                     _ = audio_chunk_queue.get_nowait()
                     audio_chunk_queue.task_done()
                 await audio_chunk_queue.put(None)
-                await asyncio.wait_for(audio_chunk_worker_task, timeout=1.0)
+                await asyncio.wait_for(audio_chunk_worker_task, timeout=10.0)
             except Exception:
                 audio_chunk_worker_task.cancel()
 

@@ -9,6 +9,9 @@
     每个 chunk → /v1/stream/prefill + /v1/stream/decode
     打断       → /v1/stream/break
     会话结束   → 清理输出目录
+    +新会话     → omni_init + 显式 prefill(cnt=0)，用户 cnt>=1
+    +每个 chunk → /v1/stream/prefill + /v1/stream/decode(SSE)
+    +中断       → 旧 HTTP API 无 break 路由；由 Worker 在任务结束后重启 C++
 """
 
 import os
@@ -38,8 +41,7 @@ _AUDIO_INPUT_SR = 16000
 _AUDIO_OUTPUT_SR = 24000
 
 # MiniCPM-o media type
-MEDIA_TYPE_AUDIO = 0
-MEDIA_TYPE_VIDEO = 1
+MEDIA_TYPE_AUDIO = 1
 MEDIA_TYPE_OMNI = 2
 
 # System prompt 模板 — 来自 modeling_minicpmo.py audio_assistant 模式
@@ -232,7 +234,11 @@ class CppBackendWorker:
         self._last_lang: str = "zh"
         self._duplex_length_penalty: float = 1.1
 
-        self._duplex_chunk_counter: int = 0
+        # Master requires explicit system-prompt prefill (cnt=0) after omni_init.
+        # User audio/image prefill starts at 1.
+        self._duplex_chunk_counter: int = 1
+        self._last_break_time: float = 0.0
+        self._cpp_log_path = os.path.join(self._temp_dir, "llama_omni_server.log")
         self._current_session_id: Optional[str] = None
         self._round_number: int = 0
         self._sent_wav_files: set = set()
@@ -291,29 +297,32 @@ class CppBackendWorker:
         length_penalty: float = 1.1,
         sampling: Optional[Dict[str, Any]] = None,
     ) -> str:
-        """Duplex 准备 → update_session_config
+        """Prepare a new master HTTP duplex session.
 
-        sampling: 上层从 DuplexConfig 抽出的 session-level sampling 旋钮
-                  （见 _call_update_session_config 文档）。
+        Do not use update_session_config as a reset: master only changes media_type.
+        Re-create context so custom prompts and the uploaded reference WAV are applied.
         """
+        if media_type not in (1, 2):
+            raise ValueError(f"Unsupported media_type={media_type}; expected 1 (audio) or 2 (omni)")
+        if sampling:
+            logger.warning("master legacy HTTP ignores dynamic sampling: %s", sorted(sampling))
+
         self._reset_output_dir()
         # omni_init 已经完成 cnt=0 的初始化 Prefill
         # 第一段真实音频必须从 cnt=1 开始
-        self._duplex_chunk_counter = 1
-        self._round_number = 0
-        self._sent_wav_files = set()
         self._duplex_length_penalty = float(length_penalty)
+        self._round_number = 0
 
-        # [BUG FIX 3] duplex_prepare 完全跳过 _call_update_session_config。
-        # 该调用会清空 LLM/TTS KV cache，把 omni_init 时已 prefill 的 system prompt 全部丢掉，
-        # 之后第一次 user audio prefill 会让 server 段错误。
-        # 直接复用 load_model() 时 omni_init 建立好的 duplex 状态。
-        # 代价：前端切语言/音色/system_prompt 在双工内不再生效（要重启 worker 才换）。
-        self._last_duplex_mode = True
-        self._last_media_type = media_type
-        if lang:
-            self._last_lang = lang
-
+        self._sent_wav_files.clear()
+        voice = ref_audio_path or prompt_wav_path or self.ref_audio_path or ""
+        self._call_omni_init(
+            media_type = media_type,
+            duplex_mode = True,
+            lang = lang,
+            system_content = system_content or system_prompt_text,
+            voice_audio = voice,
+        )
+        # _call_omni_init has already prefilled cnt=0 and set counter=1.
         os.makedirs(os.path.join(self._output_dir, "tts_wav"), exist_ok=True)
         os.makedirs(os.path.join(self._output_dir, "tts_txt"), exist_ok=True)
         os.makedirs(os.path.join(self._output_dir, "llm_debug"), exist_ok=True)
@@ -379,57 +388,74 @@ class CppBackendWorker:
         """Duplex 生成 → /v1/stream/decode + scan WAV files"""
         from core.schemas.duplex import DuplexGenerateResult
 
+        import httpx
+        self._assert_cpp_running("duplex decode")
+        if force_listen:
+            logger.warning("force_listen not implemented yby master HTTP /v1/stream/decode")
         t0 = time.perf_counter()
-
-        resp = self._http_client.post(
-            f"{self._cpp_server_url}/v1/stream/decode",
-            json={
-                "stream": True,
-                "length_penalty": float(self._duplex_length_penalty),
-            },
-            timeout=600.0,
-        )
 
         is_listen = True
         end_of_turn = False
         texts = []
 
-        if resp.status_code == 200:
-            for line in resp.text.splitlines():
-                line = line.strip()
-                if not line.startswith("data: "):
-                    continue
-                data_str = line[6:]
-                if data_str == "[DONE]":
-                    break
-                try:
-                    event = json.loads(data_str)
-                except json.JSONDecodeError:
-                    continue
+        seen_done = False
+        try:
+            with self._http_client.stream(
+                "POST",
+                f"{self._cpp_server_url}/v1/stream/decode",
+                json={
+                    "stream": True,
+                    "round_idx": self._round_number,
+                    "length_penalty": float(self._duplex_length_penalty),
+                },
+                timeout=600.0,
+            ) as resp:
+                resp.raise_for_status()
+                for line in resp.iter_lines():
+                    line = line.strip()
+                    if not line.startswith("data:"):
+                        continue
+                    data_str = line[5:].strip()
+                    if data_str == "[DONE]":
+                        seen_done = True
+                        break
+                    try:
+                        event = json.loads(data_str)
+                    except json.JSONDecodeError:
+                        logger.warning("invalid C++ SSE event: %r", data_str[:200])
+                        continue
+                    if "error" in event:
+                        raise RuntimeError(f"C++ decode error: {event['error']}")
+                    self._maybe_update_kv_cache_length(event)
+                    if "is_listen" in event:
+                        is_listen = bool(event["is_listen"])
+                    if "end_of_turn" in event:
+                        end_of_turn = bool(event["end_of_turn"])
+                    if event.get("stop"):
+                        end_of_turn = True
+                    text_part = event.get("content") or event.get("text")
+                    if text_part:
+                        texts.append(str(text_part))
+        except (httpx.HTTPError, OSError) as exc:
+            exit_code = self._cpp_process.poll() if self._cpp_process else None
+            logger.error(
+                "C++ duplex decode HTTP failure: %s; cpp_exit=%s; full_cpp_log=%s",
+                exc, exit_code, self._cpp_log_path,
+            )
+            raise RuntimeError(
+                f"C++ duplex decode stream failed (cpp_exit={exit_code}): {exc}"
+            ) from exc
 
-                self._maybe_update_kv_cache_length(event)
-
-                if "is_listen" in event:
-                    is_listen = event["is_listen"]
-                if "end_of_turn" in event:
-                    end_of_turn = event["end_of_turn"]
-                if event.get("text"):
-                    texts.append(event["text"])
-                if event.get("content"):
-                    texts.append(event["content"])
-                # if event.get("stop"):
-                #     end_of_turn = True
-
-        text = "".join(texts)
-        cost_all_ms = (time.perf_counter() - t0) * 1000
-
+        if not seen_done:
+            raise RuntimeError("C++ duplex decode SSE ended without [DONE]")
+        self._round_number += 1
         return DuplexGenerateResult(
             is_listen=is_listen,
-            text=text,
+            text="".join(texts),
             audio_data=None,
             end_of_turn=end_of_turn,
             current_time=self._duplex_chunk_counter,
-            cost_all_ms=round(cost_all_ms, 1),
+            cost_all_ms=round((time.perf_counter() - t0) * 1000, 1),
         )
 
     def duplex_finalize(self) -> None:
@@ -437,16 +463,13 @@ class CppBackendWorker:
         pass
 
     def duplex_stop(self) -> None:
-        """Duplex 停止 → /v1/stream/break"""
-        self._last_break_time = time.time()
-        try:
-            self._http_client.post(
-                f"{self._cpp_server_url}/v1/stream/break",
-                json={"reason": "duplex_stop"},
-                timeout=10.0,
-            )
-        except Exception as e:
-            logger.warning(f"duplex_stop break call failed: {e}")
+        """Master does not expose legacy /v1/stream/break.
+
+        Stop new Python input; worker.py waits for in-flight requests before
+        terminating the process during full_reinit. This is not a live interrupt.
+        """
+        self._last_break_time = 0.0
+        logger.info("duplex_stop: master HTTP has no /v1/stream/break; defer to full_reinit")
 
     def duplex_cleanup(self) -> None:
         """清理输出目录 + 清空 KV cache，确保下次会话从干净状态开始"""
@@ -460,6 +483,15 @@ class CppBackendWorker:
         except Exception as e:
             logger.warning(f"duplex_cleanup session reset failed: {e}")
         gc.collect()
+
+    def _assert_cpp_running(self, action: str) -> None:
+        proc = self._cpp_process
+        rc = proc.poll() if proc else None
+        if proc is None or rc is not None:
+            raise RuntimeError(
+                f"llama-omni-server unavailable during {action}: "
+                f"exit_code={rc}, log={self._cpp_log_path}"
+            )
 
     def is_cpp_healthy(self) -> bool:
         """检查底层 C++ llama-server 是否活着
@@ -501,7 +533,7 @@ class CppBackendWorker:
                 logger.warning(f"_stop_cpp_server: {e}")
             finally:
                 self._cpp_process = None
-                logger.info("llama-server stopped")
+                logger.info("llama-omni-server stopped")
 
     def full_reinit(self) -> None:
         """每次会话结束后完全重启 llama-server，保证下次会话状态绝对干净。"""
@@ -509,7 +541,7 @@ class CppBackendWorker:
         self._last_duplex_mode = None
         self._last_media_type = MEDIA_TYPE_AUDIO
         t_break = getattr(self, '_last_break_time', 0.0)
-        if t_break > 0.0:
+        if t_break > 0.0 and self.is_cpp_healthy():
             flag_paths = [
                 os.path.join(self._output_dir, "generation_done.flag"),
                 os.path.join(self._output_dir, "tts_wav", "generation_done.flag"),
@@ -534,9 +566,9 @@ class CppBackendWorker:
                         f"checked_paths={flag_paths}"
                     )
         try:
-            logger.info("full_reinit: stopping llama-server...")
+            logger.info("full_reinit: stopping llama-omni-server...")
             self._stop_cpp_server()
-            logger.info("full_reinit: restarting llama-server...")
+            logger.info("full_reinit: restarting llama-omni-server...")
             self._start_cpp_server()
             self._call_omni_init(media_type=MEDIA_TYPE_AUDIO, duplex_mode=True, )
             self._last_duplex_mode = True
@@ -775,7 +807,7 @@ class CppBackendWorker:
             system_content=system_content,
             sampling=sampling,
         )
-        self._duplex_chunk_counter = 0
+        self._duplex_chunk_counter = 1
         self._round_number = 0
         self._reset_output_dir()
 
@@ -977,7 +1009,7 @@ class CppBackendWorker:
         model_path = os.path.join(self.model_dir, self.llm_model)
 
         if not os.path.exists(server_bin):
-            raise RuntimeError(f"llama-server not found: {server_bin}")
+            raise RuntimeError(f"llama-omni-server not found: {server_bin}")
         if not os.path.exists(model_path):
             raise RuntimeError(f"LLM model not found: {model_path}")
 
@@ -1004,16 +1036,33 @@ class CppBackendWorker:
             start_new_session=True,
         )
 
+        proc = self._cpp_process
+        logger.info("C++ server full stdout/stderr: %s", self._cpp_log_path)
         def _log_reader():
             try:
-                for line in self._cpp_process.stdout:
-                    stripped = line.rstrip()
-                    if any(kw in stripped for kw in ("TTS", "T2W", "LLM->TTS", "wav_", "tts_thread", "generate_audio", "speek_done", "break_event", "lang", "language", "omni_set_language", "prefill", "change")):
-                        logger.info(f"[CPP] {stripped}")
-                    else:
-                        logger.debug(f"[CPP] {stripped}")
+                with open(self._cpp_log_path, "a", encoding="utf-8") as log_file:
+                    log_file.write(f"\n=== start pid={proc.pid} at {datetime.now().isoformat()} ===\n")
+                    for line in proc.stdout:
+                        log_file.write(line)
+                        log_file.flush()
+                        stripped = line.rstrip()
+                        if any(kw in stripped for kw in (
+                            "TTS", "T2W", "LLM->TTS", "wav_", "tts_thread", "generate_audio",
+                            "speek_done", "break_event", "lang", "language",
+                            "omni_set_language",
+                            "prefill", "change", "error", "ERROR", "segfault", "assert",
+                        )):
+                            logger.info("[CPP] %s", stripped)
+                        else:
+                            logger.debug("[CPP] %s", stripped)
+                    rc = proc.wait()
+                    log_file.write(f"=== process exited with code={rc} ===\n")
+                    log_file.flush()
+                    if rc != 0:
+                        logger.error("C++ server exited with code=%s (full log: %s)",
+                                                                           rc, self._cpp_log_path)
             except Exception:
-                pass
+                logger.exception("C++ log reader failed")
 
         threading.Thread(target=_log_reader, daemon=True).start()
 
@@ -1022,6 +1071,12 @@ class CppBackendWorker:
         # 强制走直连，避免 Clash/V2Ray 拦截 127.0.0.1:1908x。
         no_proxy = {"http": None, "https": None}
         for i in range(300):
+            rc = self._cpp_process.poll() if self._cpp_process else -1
+            if rc is not None:
+                raise RuntimeError(
+                    f"llama-omni-server exited during startup (rc={rc}); "
+                    f"see {self._cpp_log_path}"
+                )
             try:
                 r = requests.get(f"{self._cpp_server_url}/health", timeout=2, proxies=no_proxy)
                 if r.status_code == 200:
@@ -1034,26 +1089,16 @@ class CppBackendWorker:
         raise RuntimeError("C++ server startup timeout (300s)")
 
     def _find_server_binary(self) -> str:
-        # [Windows fix] Visual Studio 多配置生成器把 EXE 放在 build/bin/Release/llama-server.exe
-        # 上游候选只列了无后缀的 POSIX 名，os.path.exists 会失败导致回退到第 0 个不存在的路径，
-        # 之后 _start_cpp_server 抛 "llama-server not found"。这里补全 Windows 路径。
-        is_win = platform.system() == "Windows"
-        candidates = []
-        if is_win:
-            candidates += [
-                os.path.join(self.llamacpp_root, "build", "bin", "Release", "llama-server.exe"),
-                os.path.join(self.llamacpp_root, "build", "bin", "llama-server.exe"),
-            ]
-        candidates += [
-            os.path.join(self.llamacpp_root, "build/bin/llama-server"),
-            os.path.join(self.llamacpp_root, "build/bin/Release/llama-server"),
+        exe = "llama-omni-server.exe" if platform.system() == "Windows" else "llama-omni-server"
+        paths = [
+            os.path.join(self.llamacpp_root, "build", "bin", exe),
+            os.path.join(self.llamacpp_root, "build", "bin", "Release", exe),
+            os.path.join(self.llamacpp_root, "build-x64-linux-cuda-release", "bin", exe),
         ]
-        if not is_win:
-            candidates.append(os.path.join(self.llamacpp_root, "build-x64-linux-cuda-release/bin/llama-server"))
-        for c in candidates:
-            if os.path.exists(c):
-                return c
-        return candidates[0]
+        for path in paths:
+            if os.path.isfile(path):
+                return path
+        raise FileNotFoundError("llama-omni-server not found; checked: " + ", ".join(paths))
 
     def _call_omni_init(
         self,
@@ -1061,53 +1106,61 @@ class CppBackendWorker:
         duplex_mode: bool = True,
         lang: Optional[str] = None,
         system_content: Any = None,
+        voice_audio: Optional[str] = None,
     ) -> None:
-        tts_bin_dir = os.path.join(self.model_dir, "tts")
+        """Initialize master and explicitly prefill system prompt at index 0."""
+        if media_type not in (1, 2):
+            raise ValueError(
+                f"Unsupported media_type={media_type}: master supports "
+                "1 (audio), 2 (omni). For audio+optional video use 2."
+            )
+        self._assert_cpp_running("omni_init")
         os.makedirs(self._output_dir, exist_ok=True)
+        voice = self.ref_audio_path if voice_audio is None else voice_audio
+        voice = voice or ""
 
+        if voice and not os.path.isfile(voice):
+            raise FileNotFoundError(f"reference audio not found: {voice}")
+
+        effective_lang = lang or self._last_lang
+        prompts = _build_prompts_from_content(system_content, duplex_mode, effective_lang)
         req_body = {
             "media_type": media_type,
             "use_tts": True,
             "duplex_mode": duplex_mode,
-            "model_dir": self.model_dir,
-            "tts_bin_dir": tts_bin_dir,
             "tts_gpu_layers": 100,
             "token2wav_device": "gpu:0",
             "output_dir": self._output_dir,
+            "voice_clone_prompt": prompts["voice_clone_prompt"],
+            "assistant_prompt": prompts["assistant_prompt"],
         }
 
-        if self.ref_audio_path and os.path.exists(self.ref_audio_path):
-            req_body["voice_audio"] = self.ref_audio_path
+        if voice:
+            req_body["voice_audio"] = voice
 
-        effective_lang = lang or self._last_lang
-        prompts = _build_prompts_from_content(system_content, duplex_mode, effective_lang)
-        req_body["voice_clone_prompt"] = prompts["voice_clone_prompt"]
-        req_body["assistant_prompt"] = prompts["assistant_prompt"]
-        if lang:
-            self._last_lang = lang
-
-        _is_custom = bool(system_content) and prompts != _get_system_prompts(duplex_mode, effective_lang)
         logger.info(
-            f"Calling omni_init: media_type={media_type}, duplex={duplex_mode}, "
-            f"lang={effective_lang}, custom_prompt={_is_custom}"
+            "Calling omni_init media_type=%s duplex=%s lang=%s ref=%s custom_prompt=%s",
+            media_type, duplex_mode, effective_lang, voice or "<none>", bool(system_content),
         )
-        if _is_custom:
-            logger.info(
-                f"  voice_clone_prompt={prompts['voice_clone_prompt'][:100]!r}..."
-            )
-            logger.info(
-                f"  assistant_prompt={prompts['assistant_prompt'][:100]!r}..."
-            )
         resp = self._http_client.post(
             f"{self._cpp_server_url}/v1/stream/omni_init",
             json=req_body,
             timeout=120.0,
         )
-        if resp.status_code != 200:
-            raise RuntimeError(f"omni_init failed: {resp.text}")
+        resp.raise_for_status()
         payload = resp.json()
-        self._maybe_update_kv_cache_length(payload)
-        logger.info(f"omni_init success: {payload}")
+        if payload.get("success") is not True:
+            raise RuntimeError(f"C++ omni_init rejected request: {payload}")
+        # MASTER PROTOCOL: omni_init does not call stream_prefill(index=0).
+        # idx=0 is the reference audio for system prompt and starts duplex threads.
+        self._call_prefill(voice, "", 0)
+        self._duplex_chunk_counter = 1
+        self._round_number = 0
+        self._last_duplex_mode = duplex_mode
+        self._last_media_type = media_type
+        self._last_lang = effective_lang
+        self._last_kv_cache_length = 0  # master prefill response has no KV length
+        logger.info("master system prefill(cnt=0) complete; next user cnt=1")
 
     def _call_update_session_config(
         self,
@@ -1118,118 +1171,34 @@ class CppBackendWorker:
         system_content: Any = None,
         sampling: Optional[Dict[str, Any]] = None,
     ) -> None:
-        """sampling: 可选 dict，会原样下推到 /v1/stream/update_session_config，
-        当前 C++ 侧识别的字段：
-          - listen_prob_scale (float)
-          - force_listen_count (int)
-          - max_new_speak_tokens_per_chunk (int)
-          - tts_temperature (float)
-        其它字段会被 C++ 端忽略，便于将来增量扩展。"""
-        duplex_mode_changed = (
-            self._last_duplex_mode is not None and
-            self._last_duplex_mode != duplex_mode
-        )
 
-        if duplex_mode_changed:
-            # duplex ↔ simplex 切换需要 omni_init（TTS 线程函数不同）
-            # media_type 变化不需要重建——vision context 常驻，按需使用即可
-            logger.info(
-                f"duplex mode changed ({self._last_duplex_mode} -> {duplex_mode}), "
-                "calling omni_init for clean restart"
-            )
-            self._call_omni_init(
-                media_type=media_type,
-                duplex_mode=duplex_mode,
-                lang=lang,
-                system_content=system_content,
-            )
-            self._last_duplex_mode = duplex_mode
-            self._last_media_type = media_type
-
-        self._last_duplex_mode = duplex_mode
-        self._last_media_type = media_type
-
-        # Same mode — lightweight reset via break + update_session_config
-        try:
-            self._http_client.post(
-                f"{self._cpp_server_url}/v1/stream/break",
-                json={"reason": "session_config_change"},
-                timeout=10.0,
-            )
-            time.sleep(0.1)
-        except Exception:
-            pass
-
-        effective_lang = lang or self._last_lang
-        prompts = _build_prompts_from_content(system_content, duplex_mode, effective_lang)
-
-        _is_custom = bool(system_content) and prompts != _get_system_prompts(duplex_mode, effective_lang)
-        if _is_custom:
-            logger.info(
-                f"update_session_config: custom voice_clone_prompt={prompts['voice_clone_prompt'][:100]!r}..."
-            )
-
-        req_body: Dict[str, Any] = {
-            "media_type": media_type,
-            "duplex_mode": duplex_mode,
-            "voice_clone_prompt": prompts["voice_clone_prompt"],
-            "assistant_prompt": prompts["assistant_prompt"],
-        }
-        # [BUG FIX 2] 不要传 voice_audio：C++ server 收到该字段后内部 media_type 会被
-        # uninitialized memory 覆盖（dump 中看到 "media_type changed from -541209456 to 2"），
-        # 约 10 秒后必崩。omni_init 时已经传过一次 voice_audio，TTS 状态保留，无需重复设置。
-        # 保留 voice_audio 形参签名以兼容上层调用，但不下推到 C++。
-        _ = voice_audio  # 显式忽略
-        if lang:
-            self._last_lang = lang
-
-        # [Python -> C++ 透传] DuplexConfig / GenerationConfig 中 session-level 的
-        # sampling 旋钮。仅在明确给出时才下推，省略沿用 omni_init 默认。
         if sampling:
-            for key in (
-                "listen_prob_scale",
-                "force_listen_count",
-                "max_new_speak_tokens_per_chunk",
-                "tts_temperature",
-            ):
-                if key in sampling and sampling[key] is not None:
-                    req_body[key] = sampling[key]
-
-        resp = self._http_client.post(
-            f"{self._cpp_server_url}/v1/stream/update_session_config",
-            json=req_body,
-            timeout=30.0,
+            logger.warning("master ignores update_session_config sampling fields: %s", sorted(sampling))
+        self._call_omni_init(
+            media_type = media_type,
+            duplex_mode = duplex_mode,
+            lang = lang,
+            system_content = system_content,
+            voice_audio = voice_audio or self.ref_audio_path or "",
         )
-        if resp.status_code != 200:
-            raise RuntimeError(f"update_session_config failed: {resp.text}")
-        self._maybe_update_kv_cache_length(resp.json())
 
     def _call_prefill(self, audio_path: str, img_path: str, cnt: int,
                       max_slice_nums: int = -1, text: str = "") -> None:
+        self._assert_cpp_running(f"prefill cnt={cnt}")
         req_body: Dict[str, Any] = {
             "audio_path_prefix": audio_path,
             "img_path_prefix": img_path,
-            "cnt": cnt,
+            "cnt": int(cnt),
         }
         if max_slice_nums > 0:
             req_body["max_slice_nums"] = max_slice_nums
         if text:
-            # 文本走 llama-server 的 stream_prefill -> omni_embeds.user_text
-            # （turn-based 文字对话）。空串不传，保持向后兼容。
             req_body["text"] = text
-
         resp = self._http_client.post(
             f"{self._cpp_server_url}/v1/stream/prefill",
             json=req_body,
             timeout=30.0,
         )
-        if resp.status_code != 200:
-            logger.error(f"prefill failed (cnt={cnt}): {resp.text}")
-            return
-        try:
-            self._maybe_update_kv_cache_length(resp.json())
-        except Exception as e:
-            logger.debug("prefill kv_cache_length parse failed: %s", e)
 
     # ================================================================
     # Internal: data conversion helpers
